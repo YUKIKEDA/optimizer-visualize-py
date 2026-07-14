@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from scipy.optimize import dual_annealing, basinhopping, minimize
 
-from benchmarks import BENCHMARKS, f_ard, f_se_grid, ARD_BOUNDS, ARD_TRUE_OPT
+from benchmarks import BENCHMARKS, f_ard, f_se_grid, ARD_BOUNDS, ARD_TRUE_OPT, ARD_FORMULA
 
 np.random.seed(0)
 OUT_DIR = os.path.join(os.path.dirname(__file__), "outputs")
@@ -116,11 +116,13 @@ def _add_marker_shape_legend(fig, center, radii, row, col):
     """開始=三角錐 / 終了=球 を凡例に出す (描画は legendonly)。"""
     _add_mesh3d_marker(
         fig, "start", center, radii, "dimgray", "marker_start", row, col,
-        name="start (pyramid)", showlegend=True, visible="legendonly",
+        name="start of local-search segment (pyramid)", showlegend=True,
+        visible="legendonly",
     )
     _add_mesh3d_marker(
         fig, "end", center, radii, "dimgray", "marker_end", row, col,
-        name="end (sphere)", showlegend=True, visible="legendonly",
+        name="end of local-search segment (sphere)", showlegend=True,
+        visible="legendonly",
     )
 
 
@@ -224,67 +226,113 @@ def _z_with_breaks(z):
     return [None if not np.isfinite(v) else float(v) for v in z]
 
 
-def _add_path_3d(fig, path, z, color, name, legendgroup, row, col,
-                 radii, showlegend=False, width=4, opacity=0.9):
-    xs, ys = _coords_with_breaks(path, cols=(0, 1))
-    zs = _z_with_breaks(z)
-    finite = _finite_points(path)
-    if len(finite) == 0:
-        return
-    finite_z = z[np.isfinite(z)]
+def split_path_segments(path, z=None):
+    """NaN 区切りでセグメントに分割する。"""
+    path = np.asarray(path, dtype=float)
+    z = None if z is None else np.asarray(z, dtype=float)
+    segs, zsegs = [], []
+    cur, curz = [], []
+    for i, p in enumerate(path):
+        if np.isfinite(p).all():
+            cur.append(p)
+            if z is not None:
+                curz.append(z[i])
+        else:
+            if cur:
+                segs.append(np.asarray(cur, dtype=float))
+                if z is not None:
+                    zsegs.append(np.asarray(curz, dtype=float))
+            cur, curz = [], []
+    if cur:
+        segs.append(np.asarray(cur, dtype=float))
+        if z is not None:
+            zsegs.append(np.asarray(curz, dtype=float))
+    return (segs, zsegs) if z is not None else segs
 
-    fig.add_trace(go.Scatter3d(
-        x=xs, y=ys, z=zs,
-        mode="lines",
-        line=dict(color=color, width=width),
-        opacity=opacity,
-        name=name,
-        legendgroup=legendgroup,
-        showlegend=showlegend,
-        hovertemplate=f"{name}<br>x=%{{x:.3f}}<br>y=%{{y:.3f}}<br>z=%{{z:.3f}}<extra></extra>",
-    ), row=row, col=col)
-    _add_mesh3d_marker(
-        fig, "start",
-        (finite[0, 0], finite[0, 1], float(finite_z[0])),
-        radii, color, legendgroup, row, col,
-    )
-    _add_mesh3d_marker(
-        fig, "end",
-        (finite[-1, 0], finite[-1, 1], float(finite_z[-1])),
-        radii, color, legendgroup, row, col,
-    )
+
+def thin_points(pts, zvals=None, max_points=30):
+    """セグメント内の点を間引く (先頭・末尾は必ず残す)。"""
+    pts = np.asarray(pts, dtype=float)
+    n = len(pts)
+    if n <= max_points:
+        return (pts, zvals) if zvals is not None else pts
+    idx = np.unique(np.linspace(0, n - 1, max_points, dtype=int))
+    pts_t = pts[idx]
+    if zvals is None:
+        return pts_t
+    return pts_t, np.asarray(zvals, dtype=float)[idx]
+
+
+def _add_path_3d(fig, path, z, color, name, legendgroup, row, col,
+                 radii, showlegend=False, width=4, opacity=0.9, max_points=30):
+    segs, zsegs = split_path_segments(path, z)
+    if not segs:
+        return
+
+    first_line = True
+    for seg, zseg in zip(segs, zsegs):
+        if len(seg) == 0:
+            continue
+        seg, zseg = thin_points(seg, zseg, max_points=max_points)
+        fig.add_trace(go.Scatter3d(
+            x=seg[:, 0], y=seg[:, 1], z=zseg,
+            mode="lines",
+            line=dict(color=color, width=width),
+            opacity=opacity,
+            name=name,
+            legendgroup=legendgroup,
+            showlegend=showlegend and first_line,
+            hovertemplate=f"{name}<br>x=%{{x:.3f}}<br>y=%{{y:.3f}}<br>z=%{{z:.3f}}<extra></extra>",
+        ), row=row, col=col)
+        first_line = False
+        # 各セグメントの開始・終了マーカー
+        _add_mesh3d_marker(
+            fig, "start",
+            (seg[0, 0], seg[0, 1], float(zseg[0])),
+            radii, color, legendgroup, row, col,
+        )
+        _add_mesh3d_marker(
+            fig, "end",
+            (seg[-1, 0], seg[-1, 1], float(zseg[-1])),
+            radii, color, legendgroup, row, col,
+        )
 
 
 def _add_param_path_3d(fig, path, color, name, legendgroup, row, col,
-                       radii, showlegend=False, width=4, opacity=0.9):
+                       radii, showlegend=False, width=4, opacity=0.9, max_points=30):
     """(u, v, w) パラメータ空間上の経路。"""
-    xs, ys, zs = _coords_with_breaks(path, cols=(0, 1, 2))
-    finite = _finite_points(path)
-    if len(finite) == 0:
+    segs = split_path_segments(path)
+    if not segs:
         return
 
-    fig.add_trace(go.Scatter3d(
-        x=xs, y=ys, z=zs,
-        mode="lines",
-        line=dict(color=color, width=width),
-        opacity=opacity,
-        name=name,
-        legendgroup=legendgroup,
-        showlegend=showlegend,
-        hovertemplate=(
-            f"{name}<br>u=%{{x:.3f}}<br>v=%{{y:.3f}}<br>w=%{{z:.3f}}<extra></extra>"
-        ),
-    ), row=row, col=col)
-    _add_mesh3d_marker(
-        fig, "start",
-        (finite[0, 0], finite[0, 1], finite[0, 2]),
-        radii, color, legendgroup, row, col,
-    )
-    _add_mesh3d_marker(
-        fig, "end",
-        (finite[-1, 0], finite[-1, 1], finite[-1, 2]),
-        radii, color, legendgroup, row, col,
-    )
+    first_line = True
+    for seg in segs:
+        if len(seg) == 0:
+            continue
+        seg = thin_points(seg, max_points=max_points)
+        fig.add_trace(go.Scatter3d(
+            x=seg[:, 0], y=seg[:, 1], z=seg[:, 2],
+            mode="lines",
+            line=dict(color=color, width=width),
+            opacity=opacity,
+            name=name,
+            legendgroup=legendgroup,
+            showlegend=showlegend and first_line,
+            hovertemplate=(
+                f"{name}<br>u=%{{x:.3f}}<br>v=%{{y:.3f}}<br>w=%{{z:.3f}}<extra></extra>"
+            ),
+        ), row=row, col=col)
+        first_line = False
+        _add_mesh3d_marker(
+            fig, "start",
+            (seg[0, 0], seg[0, 1], seg[0, 2]),
+            radii, color, legendgroup, row, col,
+        )
+        _add_mesh3d_marker(
+            fig, "end",
+            (seg[-1, 0], seg[-1, 1], seg[-1, 2]),
+            radii, color, legendgroup, row, col,
+        )
 
 
 def plot_benchmark(name, spec):
@@ -340,6 +388,7 @@ def plot_benchmark(name, spec):
             fig, p, _path_z(func, p, z_clip), color="white",
             name="Nelder-Mead path (x8 restarts)", legendgroup="nm",
             row=1, col=1, radii=radii, showlegend=(i == 0), width=2, opacity=0.35,
+            max_points=25,
         )
 
     if len(_finite_points(bh_path)) > 1:
@@ -347,6 +396,7 @@ def plot_benchmark(name, spec):
             fig, bh_path, _path_z(func, bh_path, z_clip), color="orange",
             name="basinhopping path (SA+MH proxy)", legendgroup="bh",
             row=1, col=1, radii=radii, showlegend=True, width=5, opacity=0.95,
+            max_points=20,
         )
 
     if len(_finite_points(da_path)) > 1:
@@ -354,6 +404,7 @@ def plot_benchmark(name, spec):
             fig, da_path, _path_z(func, da_path, z_clip), color="red",
             name="dual_annealing path", legendgroup="da",
             row=1, col=1, radii=radii, showlegend=True, width=4, opacity=0.85,
+            max_points=25,
         )
 
     z_opt = float(min(func(true_opt), z_clip))
@@ -374,7 +425,10 @@ def plot_benchmark(name, spec):
         row=1, col=1,
     )
     fig.update_layout(
-        title=dict(text=f"benchmark: {name} (3D)", x=0.5, xanchor="center"),
+        title=dict(
+            text=f"benchmark: {name} (3D)<br>{spec['formula']}",
+            x=0.5, xanchor="center",
+        ),
         legend=dict(
             orientation="h",
             yanchor="top", y=-0.08,
@@ -384,12 +438,12 @@ def plot_benchmark(name, spec):
             borderwidth=1,
         ),
         width=900,
-        height=700,
-        margin=dict(l=0, r=80, t=50, b=80),
+        height=750,
+        margin=dict(l=0, r=80, t=100, b=80),
     )
 
     out_path = os.path.join(OUT_DIR, f"benchmark_{name}.html")
-    fig.write_html(out_path, include_plotlyjs=True)
+    fig.write_html(out_path, include_plotlyjs=True, include_mathjax="cdn")
 
     dist_da = np.linalg.norm(da_res.x - true_opt)
     dist_bh = np.linalg.norm(bh_res.x - true_opt)
@@ -483,12 +537,12 @@ def plot_ard():
             fig, p, _path_z(f_ard, p, z_clip), color="white",
             name="Nelder-Mead path (x8 restarts)", legendgroup="nm",
             row=1, col=1, radii=radii_surf, showlegend=(i == 0),
-            width=2, opacity=0.35,
+            width=2, opacity=0.35, max_points=25,
         )
         _add_param_path_3d(
             fig, p, color="white", name="Nelder-Mead path (x8 restarts)",
             legendgroup="nm", row=1, col=2, radii=radii_param,
-            showlegend=False, width=2, opacity=0.35,
+            showlegend=False, width=2, opacity=0.35, max_points=25,
         )
 
     if len(_finite_points(bh_path)) > 1:
@@ -496,10 +550,12 @@ def plot_ard():
             fig, bh_path, _path_z(f_ard, bh_path, z_clip), color="orange",
             name="basinhopping path (SA+MH proxy)", legendgroup="bh",
             row=1, col=1, radii=radii_surf, showlegend=True, width=5, opacity=0.95,
+            max_points=20,
         )
         _add_param_path_3d(
             fig, bh_path, color="orange", name="basinhopping path (SA+MH proxy)",
             legendgroup="bh", row=1, col=2, radii=radii_param, width=5, opacity=0.95,
+            max_points=20,
         )
 
     if len(_finite_points(da_path)) > 1:
@@ -507,10 +563,12 @@ def plot_ard():
             fig, da_path, _path_z(f_ard, da_path, z_clip), color="red",
             name="dual_annealing path", legendgroup="da",
             row=1, col=1, radii=radii_surf, showlegend=True, width=4, opacity=0.85,
+            max_points=25,
         )
         _add_param_path_3d(
             fig, da_path, color="red", name="dual_annealing path",
             legendgroup="da", row=1, col=2, radii=radii_param, width=4, opacity=0.85,
+            max_points=25,
         )
 
     z_opt = float(min(f_ard(true_opt), z_clip))
@@ -540,7 +598,10 @@ def plot_ard():
 
     fig.update_layout(
         title=dict(
-            text="benchmark: ard (3 vars: u, v, w — w is near-irrelevant ridge)",
+            text=(
+                "benchmark: ard (3 vars: u, v, w — w is near-irrelevant ridge)"
+                f"<br>{ARD_FORMULA}"
+            ),
             x=0.5, xanchor="center",
         ),
         legend=dict(
@@ -552,12 +613,12 @@ def plot_ard():
             borderwidth=1,
         ),
         width=1200,
-        height=650,
-        margin=dict(l=0, r=80, t=60, b=90),
+        height=700,
+        margin=dict(l=0, r=80, t=100, b=90),
     )
 
     out_path = os.path.join(OUT_DIR, "benchmark_ard.html")
-    fig.write_html(out_path, include_plotlyjs=True)
+    fig.write_html(out_path, include_plotlyjs=True, include_mathjax="cdn")
 
     print("\n=== ard (3 variables: u, v, w) ===")
     print(f"true optimum      : x={true_opt}, f={f_ard(true_opt):.4f}")

@@ -95,9 +95,33 @@ def f_periodic_grid(U, V, decay=0.6, n_alias=5):
 
 
 BENCHMARKS = {
-    "se": dict(func=f_se, grid=f_se_grid, bounds=SE_BOUNDS, true_opt=SE_TRUE_OPT,
-               labels=("log10(lengthscale)", "log10(noise)")),
-    "periodic": dict(func=f_periodic, grid=f_periodic_grid, bounds=PERIODIC_BOUNDS,
-                      true_opt=PERIODIC_TRUE_OPT,
-                      labels=("log10(period)", "log10(lengthscale)")),
+    "se": dict(
+        func=f_se, grid=f_se_grid, bounds=SE_BOUNDS, true_opt=SE_TRUE_OPT,
+        labels=("log10(lengthscale)", "log10(noise)"),
+        formula=(
+            r"$f(u,v)=-\log\Big("
+            r"e^{-[(u+1)^{2}+(v+2.2)^{2}]/(2\cdot 0.15^{2})}"
+            r"+0.4\,e^{-[(u-0.6)^{2}+(v+0.3)^{2}]/(2\cdot 0.55^{2})}"
+            r"+\varepsilon\Big)$"
+        ),
+    ),
+    "periodic": dict(
+        func=f_periodic, grid=f_periodic_grid, bounds=PERIODIC_BOUNDS,
+        true_opt=PERIODIC_TRUE_OPT,
+        labels=("log10(period)", "log10(lengthscale)"),
+        formula=(
+            r"$f(u,v)=-\log\Big(\sum_{k=1}^{5} k^{-0.6}"
+            r"\exp\big(-(u-\log_{10}(2/k))^{2}/(2\sigma_{u,k}^{2})"
+            r"-(v-v_{k})^{2}/(2\cdot 0.2^{2})\big)+\varepsilon\Big)$"
+            r"<br>"
+            r"$\sigma_{u,1}=0.07,\;\sigma_{u,k\geq 2}=0.20,\;"
+            r"v_{k}=-0.3+0.18(k-1)$"
+        ),
+    ),
 }
+
+ARD_FORMULA = (
+    r"$f(u,v,w)=f_{\mathrm{SE}}(u,v)+3\big(1-e^{-w^{2}/2}\big)$"
+    r"<br>"
+    r"($f_{\mathrm{SE}}$: same bimodal mixture as se benchmark)"
+)
