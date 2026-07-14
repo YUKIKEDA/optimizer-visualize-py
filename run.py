@@ -90,7 +90,7 @@ def _marker_radii(x_span, y_span, z_span, frac=0.012, aspect_z=1.0):
 
 
 def _add_mesh3d_marker(fig, kind, center, radii, color, legendgroup, row, col,
-                       name=None, showlegend=False, opacity=0.95):
+                       name=None, showlegend=False, opacity=0.95, visible=True):
     if kind == "start":
         x, y, z, i, j, k = _pyramid_mesh(center, radii)
     elif kind == "opt":
@@ -107,8 +107,21 @@ def _add_mesh3d_marker(fig, kind, center, radii, color, legendgroup, row, col,
         name=name or kind,
         legendgroup=legendgroup,
         showlegend=showlegend,
+        visible=visible,
         hoverinfo="skip",
     ), row=row, col=col)
+
+
+def _add_marker_shape_legend(fig, center, radii, row, col):
+    """開始=三角錐 / 終了=球 を凡例に出す (描画は legendonly)。"""
+    _add_mesh3d_marker(
+        fig, "start", center, radii, "dimgray", "marker_start", row, col,
+        name="start (pyramid)", showlegend=True, visible="legendonly",
+    )
+    _add_mesh3d_marker(
+        fig, "end", center, radii, "dimgray", "marker_end", row, col,
+        name="end (sphere)", showlegend=True, visible="legendonly",
+    )
 
 
 def _domain_scale(bounds):
@@ -344,6 +357,7 @@ def plot_benchmark(name, spec):
         )
 
     z_opt = float(min(func(true_opt), z_clip))
+    _add_marker_shape_legend(fig, (true_opt[0], true_opt[1], z_opt), radii, 1, 1)
     _add_mesh3d_marker(
         fig, "opt", (true_opt[0], true_opt[1], z_opt),
         radii, "cyan", "opt", 1, 1,
@@ -500,6 +514,7 @@ def plot_ard():
         )
 
     z_opt = float(min(f_ard(true_opt), z_clip))
+    _add_marker_shape_legend(fig, (true_opt[0], true_opt[1], z_opt), radii_surf, 1, 1)
     _add_mesh3d_marker(
         fig, "opt", (true_opt[0], true_opt[1], z_opt),
         radii_surf, "cyan", "opt", 1, 1,
