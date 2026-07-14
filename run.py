@@ -1,10 +1,6 @@
 """
 scipy.optimize (dual_annealing / basinhopping) でベンチマーク関数を評価し、
-探索経路を等高線図 / 3D曲面に重ねて可視化する。
-
-- dual_annealing : Simulated Annealing 系 (SAに相当)
-- basinhopping   : 局所探索 + Metropolis判定による受理/棄却 (MHに相当)
-                   => 組み合わせると "SA+MH" 的な挙動の比較になる
+探索経路を 3D 曲面に重ねて可視化する。
 """
 
 import os
@@ -29,29 +25,159 @@ COLORBAR = dict(
 )
 
 
+def _uv_sphere_mesh(center, radii, nu=14, nv=10):
+    """データ座標系での楕円体メッシュ (シーンの軸スケール差を補正して球に見せる)。"""
+    cx, cy, cz = center
+    rx, ry, rz = radii
+    u = np.linspace(0, 2 * np.pi, nu, endpoint=False)
+    v = np.linspace(0, np.pi, nv)
+    uu, vv = np.meshgrid(u, v)
+    x = (cx + rx * np.sin(vv) * np.cos(uu)).ravel()
+    y = (cy + ry * np.sin(vv) * np.sin(uu)).ravel()
+    z = (cz + rz * np.cos(vv)).ravel()
+    i, j, k = [], [], []
+    for iv in range(nv - 1):
+        for iu in range(nu):
+            a = iv * nu + iu
+            b = iv * nu + (iu + 1) % nu
+            c = (iv + 1) * nu + iu
+            d = (iv + 1) * nu + (iu + 1) % nu
+            i.extend([a, a])
+            j.extend([b, c])
+            k.extend([d, d])
+    return x, y, z, i, j, k
+
+
+def _pyramid_mesh(center, radii):
+    """開始点用の三角錐 (2Dの△に対応する立体)。"""
+    cx, cy, cz = center
+    rx, ry, rz = radii
+    # 頂点 + 底面3点
+    verts = np.array([
+        [cx, cy, cz + rz],
+        [cx + rx, cy, cz - rz * 0.6],
+        [cx - 0.5 * rx, cy + 0.866 * ry, cz - rz * 0.6],
+        [cx - 0.5 * rx, cy - 0.866 * ry, cz - rz * 0.6],
+    ])
+    faces = [(0, 1, 2), (0, 2, 3), (0, 3, 1), (1, 3, 2)]
+    i, j, k = zip(*faces)
+    return verts[:, 0], verts[:, 1], verts[:, 2], list(i), list(j), list(k)
+
+
+def _octahedron_mesh(center, radii):
+    """真の最適解用の八面体。"""
+    cx, cy, cz = center
+    rx, ry, rz = radii
+    verts = np.array([
+        [cx + rx, cy, cz],
+        [cx - rx, cy, cz],
+        [cx, cy + ry, cz],
+        [cx, cy - ry, cz],
+        [cx, cy, cz + rz],
+        [cx, cy, cz - rz],
+    ])
+    faces = [
+        (4, 0, 2), (4, 2, 1), (4, 1, 3), (4, 3, 0),
+        (5, 2, 0), (5, 1, 2), (5, 3, 1), (5, 0, 3),
+    ]
+    i, j, k = zip(*faces)
+    return verts[:, 0], verts[:, 1], verts[:, 2], list(i), list(j), list(k)
+
+
+def _marker_radii(x_span, y_span, z_span, frac=0.012, aspect_z=1.0):
+    """画面上でほぼ球に見えるよう、シーンの aspect を考慮して半径を決める。"""
+    return (frac * x_span, frac * y_span, frac * z_span / max(aspect_z, 1e-6))
+
+
+def _add_mesh3d_marker(fig, kind, center, radii, color, legendgroup, row, col,
+                       name=None, showlegend=False, opacity=0.95):
+    if kind == "start":
+        x, y, z, i, j, k = _pyramid_mesh(center, radii)
+    elif kind == "opt":
+        x, y, z, i, j, k = _octahedron_mesh(center, radii)
+    else:  # end
+        x, y, z, i, j, k = _uv_sphere_mesh(center, radii)
+    fig.add_trace(go.Mesh3d(
+        x=x, y=y, z=z, i=i, j=j, k=k,
+        color=color,
+        opacity=opacity,
+        flatshading=False,
+        lighting=dict(ambient=0.45, diffuse=0.8, specular=0.4, roughness=0.4),
+        lightposition=dict(x=100, y=200, z=300),
+        name=name or kind,
+        legendgroup=legendgroup,
+        showlegend=showlegend,
+        hoverinfo="skip",
+    ), row=row, col=col)
+
+
+def _domain_scale(bounds):
+    spans = np.array([hi - lo for lo, hi in bounds], dtype=float)
+    return float(np.linalg.norm(spans))
+
+
+def break_teleports(path, bounds, jump_frac=0.1):
+    """SA/盆地間の大きな飛躍で線を切り、局所探索だけ連続軌跡として描く。"""
+    path = np.asarray(path, dtype=float)
+    if len(path) == 0:
+        return path
+    thresh = jump_frac * _domain_scale(bounds)
+    out = [path[0]]
+    for i in range(1, len(path)):
+        if np.linalg.norm(path[i] - path[i - 1]) > thresh:
+            out.append(np.full(path.shape[1], np.nan))
+        out.append(path[i])
+    return np.asarray(out, dtype=float)
+
+
+def _finite_points(path):
+    path = np.asarray(path, dtype=float)
+    mask = np.isfinite(path).all(axis=1)
+    return path[mask]
+
+
+def _coords_with_breaks(path, cols=(0, 1)):
+    """Plotly の線切断用に NaN を None へ変換した座標列を返す。"""
+    series = [[] for _ in cols]
+    for p in path:
+        if np.isfinite(p).all():
+            for s, c in zip(series, cols):
+                s.append(float(p[c]))
+        else:
+            for s in series:
+                s.append(None)
+    return series
+
+
 def run_dual_annealing(func, bounds, x0):
-    path = []
+    """局所最小化の各反復を記録し、盆地間ジャンプは描画時に切断する。"""
+    path = [np.asarray(x0, dtype=float)]
 
-    def cb(x, f, context):
-        path.append(np.array(x, dtype=float))
+    def local_cb(xk):
+        path.append(np.asarray(xk, dtype=float))
 
-    res = dual_annealing(func, bounds=bounds, x0=x0, callback=cb, seed=0, maxiter=300)
-    return res, np.array([x0] + path)
+    res = dual_annealing(
+        func, bounds=bounds, x0=x0, seed=0, maxiter=300,
+        minimizer_kwargs=dict(
+            method="Nelder-Mead", bounds=bounds, callback=local_cb,
+        ),
+    )
+    return res, break_teleports(path, bounds)
 
 
 def run_basinhopping(func, bounds, x0):
-    path = []
+    path = [np.asarray(x0, dtype=float)]
 
-    def cb(x, f, accept):
-        if accept:
-            path.append(np.array(x, dtype=float))
+    def local_cb(xk):
+        path.append(np.asarray(xk, dtype=float))
 
-    minimizer_kwargs = dict(method="Nelder-Mead", bounds=bounds)
     res = basinhopping(
-        func, x0, niter=150, callback=cb, seed=0,
-        minimizer_kwargs=minimizer_kwargs, stepsize=0.6,
+        func, x0, niter=150, seed=0, stepsize=0.6,
+        minimizer_kwargs=dict(
+            method="Nelder-Mead", bounds=bounds, callback=local_cb,
+        ),
     )
-    return res, np.array([x0] + path) if path else np.array([x0])
+    return res, break_teleports(path, bounds)
 
 
 def run_nelder_mead_multistart(func, bounds, n_starts=8):
@@ -74,47 +200,28 @@ def run_nelder_mead_multistart(func, bounds, n_starts=8):
 
 
 def _path_z(func, path, z_clip):
-    return np.minimum(np.array([func(p) for p in path], dtype=float), z_clip)
+    z = np.full(len(path), np.nan, dtype=float)
+    for i, p in enumerate(path):
+        if np.isfinite(p).all():
+            z[i] = min(float(func(p)), z_clip)
+    return z
 
 
-def _add_path_2d(fig, path, color, name, legendgroup, row, col,
-                 showlegend=True, width=1.5, opacity=0.8):
-    fig.add_trace(go.Scatter(
-        x=path[:, 0], y=path[:, 1],
-        mode="lines",
-        line=dict(color=color, width=width),
-        opacity=opacity,
-        name=name,
-        legendgroup=legendgroup,
-        showlegend=showlegend,
-        hovertemplate=f"{name}<br>x=%{{x:.3f}}<br>y=%{{y:.3f}}<extra></extra>",
-    ), row=row, col=col)
-    fig.add_trace(go.Scatter(
-        x=[path[0, 0]], y=[path[0, 1]],
-        mode="markers",
-        marker=dict(symbol="triangle-up-open", size=12, color=color,
-                    line=dict(width=2, color=color)),
-        name=f"{name} start",
-        legendgroup=legendgroup,
-        showlegend=False,
-        hovertemplate=f"{name} start<br>x=%{{x:.3f}}<br>y=%{{y:.3f}}<extra></extra>",
-    ), row=row, col=col)
-    fig.add_trace(go.Scatter(
-        x=[path[-1, 0]], y=[path[-1, 1]],
-        mode="markers",
-        marker=dict(symbol="circle", size=10, color=color,
-                    line=dict(width=1, color="black")),
-        name=f"{name} end",
-        legendgroup=legendgroup,
-        showlegend=False,
-        hovertemplate=f"{name} end<br>x=%{{x:.3f}}<br>y=%{{y:.3f}}<extra></extra>",
-    ), row=row, col=col)
+def _z_with_breaks(z):
+    return [None if not np.isfinite(v) else float(v) for v in z]
 
 
 def _add_path_3d(fig, path, z, color, name, legendgroup, row, col,
-                 showlegend=False, width=4, opacity=0.9):
+                 radii, showlegend=False, width=4, opacity=0.9):
+    xs, ys = _coords_with_breaks(path, cols=(0, 1))
+    zs = _z_with_breaks(z)
+    finite = _finite_points(path)
+    if len(finite) == 0:
+        return
+    finite_z = z[np.isfinite(z)]
+
     fig.add_trace(go.Scatter3d(
-        x=path[:, 0], y=path[:, 1], z=z,
+        x=xs, y=ys, z=zs,
         mode="lines",
         line=dict(color=color, width=width),
         opacity=opacity,
@@ -123,26 +230,48 @@ def _add_path_3d(fig, path, z, color, name, legendgroup, row, col,
         showlegend=showlegend,
         hovertemplate=f"{name}<br>x=%{{x:.3f}}<br>y=%{{y:.3f}}<br>z=%{{z:.3f}}<extra></extra>",
     ), row=row, col=col)
+    _add_mesh3d_marker(
+        fig, "start",
+        (finite[0, 0], finite[0, 1], float(finite_z[0])),
+        radii, color, legendgroup, row, col,
+    )
+    _add_mesh3d_marker(
+        fig, "end",
+        (finite[-1, 0], finite[-1, 1], float(finite_z[-1])),
+        radii, color, legendgroup, row, col,
+    )
+
+
+def _add_param_path_3d(fig, path, color, name, legendgroup, row, col,
+                       radii, showlegend=False, width=4, opacity=0.9):
+    """(u, v, w) パラメータ空間上の経路。"""
+    xs, ys, zs = _coords_with_breaks(path, cols=(0, 1, 2))
+    finite = _finite_points(path)
+    if len(finite) == 0:
+        return
+
     fig.add_trace(go.Scatter3d(
-        x=[path[0, 0]], y=[path[0, 1]], z=[z[0]],
-        mode="markers",
-        marker=dict(symbol="diamond", size=5, color=color,
-                    line=dict(width=1, color=color)),
-        name=f"{name} start",
+        x=xs, y=ys, z=zs,
+        mode="lines",
+        line=dict(color=color, width=width),
+        opacity=opacity,
+        name=name,
         legendgroup=legendgroup,
-        showlegend=False,
-        hovertemplate=f"{name} start<br>x=%{{x:.3f}}<br>y=%{{y:.3f}}<br>z=%{{z:.3f}}<extra></extra>",
+        showlegend=showlegend,
+        hovertemplate=(
+            f"{name}<br>u=%{{x:.3f}}<br>v=%{{y:.3f}}<br>w=%{{z:.3f}}<extra></extra>"
+        ),
     ), row=row, col=col)
-    fig.add_trace(go.Scatter3d(
-        x=[path[-1, 0]], y=[path[-1, 1]], z=[z[-1]],
-        mode="markers",
-        marker=dict(symbol="circle", size=4, color=color,
-                    line=dict(width=1, color="black")),
-        name=f"{name} end",
-        legendgroup=legendgroup,
-        showlegend=False,
-        hovertemplate=f"{name} end<br>x=%{{x:.3f}}<br>y=%{{y:.3f}}<br>z=%{{z:.3f}}<extra></extra>",
-    ), row=row, col=col)
+    _add_mesh3d_marker(
+        fig, "start",
+        (finite[0, 0], finite[0, 1], finite[0, 2]),
+        radii, color, legendgroup, row, col,
+    )
+    _add_mesh3d_marker(
+        fig, "end",
+        (finite[-1, 0], finite[-1, 1], finite[-1, 2]),
+        radii, color, legendgroup, row, col,
+    )
 
 
 def plot_benchmark(name, spec):
@@ -165,29 +294,15 @@ def plot_benchmark(name, spec):
     bh_res, bh_path = run_basinhopping(func, bounds, x0_shared)
     nm_res, nm_paths = run_nelder_mead_multistart(func, bounds)
 
-    fig = make_subplots(
-        rows=1, cols=2,
-        specs=[[{"type": "xy"}, {"type": "scene"}]],
-        subplot_titles=("2D contour", "3D surface"),
-        column_widths=[0.48, 0.52],
-        horizontal_spacing=0.08,
-    )
+    x_span = bounds[0][1] - bounds[0][0]
+    y_span = bounds[1][1] - bounds[1][0]
+    z_span = float(Z_clipped.max() - Z_clipped.min()) or 1.0
+    radii = _marker_radii(x_span, y_span, z_span, aspect_z=0.55)
 
-    # 滑らかな連続塗りつぶし (heatmap coloring + 高 ncontours)
-    fig.add_trace(go.Contour(
-        x=u, y=v, z=Z_clipped,
-        colorscale="Viridis",
-        ncontours=100,
-        contours=dict(coloring="heatmap", showlines=False),
-        line=dict(width=0),
-        colorbar=COLORBAR,
-        hovertemplate=(
-            f"{xlabel}=%{{x:.3f}}<br>{ylabel}=%{{y:.3f}}"
-            "<br>z=%{z:.3f}<extra></extra>"
-        ),
-        name="landscape",
-        showlegend=False,
-    ), row=1, col=1)
+    fig = make_subplots(
+        rows=1, cols=1,
+        specs=[[{"type": "scene"}]],
+    )
 
     fig.add_trace(go.Surface(
         x=u, y=v, z=Z_clipped,
@@ -195,7 +310,7 @@ def plot_benchmark(name, spec):
         cmin=float(Z_clipped.min()),
         cmax=float(Z_clipped.max()),
         opacity=0.95,
-        showscale=False,
+        colorbar=COLORBAR,
         contours=dict(
             z=dict(show=True, usecolormap=True, project_z=False, width=1),
         ),
@@ -204,81 +319,37 @@ def plot_benchmark(name, spec):
             "<br>z=%{z:.3f}<extra></extra>"
         ),
         name="surface",
-    ), row=1, col=2)
+        showlegend=False,
+    ), row=1, col=1)
 
-    # 開始 = 三角 / 終了 = 丸
     for i, p in enumerate(nm_paths):
-        _add_path_2d(
-            fig, p, color="white", name="Nelder-Mead path (x8 restarts)",
-            legendgroup="nm", row=1, col=1, showlegend=(i == 0),
-            width=1, opacity=0.35,
-        )
         _add_path_3d(
             fig, p, _path_z(func, p, z_clip), color="white",
             name="Nelder-Mead path (x8 restarts)", legendgroup="nm",
-            row=1, col=2, showlegend=False, width=2, opacity=0.35,
+            row=1, col=1, radii=radii, showlegend=(i == 0), width=2, opacity=0.35,
         )
 
-    if len(bh_path) > 1:
-        _add_path_2d(
-            fig, bh_path, color="orange", name="basinhopping path (SA+MH proxy)",
-            legendgroup="bh", row=1, col=1, width=1.5, opacity=0.85,
-        )
+    if len(_finite_points(bh_path)) > 1:
         _add_path_3d(
             fig, bh_path, _path_z(func, bh_path, z_clip), color="orange",
             name="basinhopping path (SA+MH proxy)", legendgroup="bh",
-            row=1, col=2, width=5, opacity=0.95,
+            row=1, col=1, radii=radii, showlegend=True, width=5, opacity=0.95,
         )
 
-    if len(da_path) > 1:
-        _add_path_2d(
-            fig, da_path, color="red", name="dual_annealing path",
-            legendgroup="da", row=1, col=1, width=1.2, opacity=0.7,
-        )
+    if len(_finite_points(da_path)) > 1:
         _add_path_3d(
             fig, da_path, _path_z(func, da_path, z_clip), color="red",
             name="dual_annealing path", legendgroup="da",
-            row=1, col=2, width=4, opacity=0.85,
+            row=1, col=1, radii=radii, showlegend=True, width=4, opacity=0.85,
         )
 
     z_opt = float(min(func(true_opt), z_clip))
-    fig.add_trace(go.Scatter(
-        x=[true_opt[0]], y=[true_opt[1]],
-        mode="markers",
-        marker=dict(symbol="star", size=16, color="cyan",
-                    line=dict(width=1, color="black")),
-        name="true optimum",
-        legendgroup="opt",
-        hovertemplate="true optimum<br>x=%{x:.3f}<br>y=%{y:.3f}<extra></extra>",
-    ), row=1, col=1)
-    fig.add_trace(go.Scatter3d(
-        x=[true_opt[0]], y=[true_opt[1]], z=[z_opt],
-        mode="markers",
-        marker=dict(symbol="diamond", size=6, color="cyan",
-                    line=dict(width=1, color="black")),
-        name="true optimum",
-        legendgroup="opt",
-        showlegend=False,
-        hovertemplate=(
-            "true optimum<br>x=%{x:.3f}<br>y=%{y:.3f}<br>z=%{z:.3f}<extra></extra>"
-        ),
-    ), row=1, col=2)
+    _add_mesh3d_marker(
+        fig, "opt", (true_opt[0], true_opt[1], z_opt),
+        radii, "cyan", "opt", 1, 1,
+        name="true optimum (octahedron)", showlegend=True,
+    )
 
-    fig.add_trace(go.Scatter(
-        x=[None], y=[None], mode="markers",
-        marker=dict(symbol="triangle-up-open", size=10, color="gray",
-                    line=dict(width=2, color="gray")),
-        name="start point (hollow triangle)",
-    ), row=1, col=1)
-    fig.add_trace(go.Scatter(
-        x=[None], y=[None], mode="markers",
-        marker=dict(symbol="circle", size=9, color="gray",
-                    line=dict(width=1, color="black")),
-        name="end point (filled circle)",
-    ), row=1, col=1)
-
-    fig.update_xaxes(title_text=xlabel, row=1, col=1)
-    fig.update_yaxes(title_text=ylabel, scaleanchor="x", scaleratio=1, row=1, col=1)
     fig.update_scenes(
         xaxis_title=xlabel,
         yaxis_title=ylabel,
@@ -286,25 +357,21 @@ def plot_benchmark(name, spec):
         aspectmode="manual",
         aspectratio=dict(x=1, y=1, z=0.55),
         camera=dict(eye=dict(x=1.5, y=1.5, z=1.1)),
-        row=1, col=2,
+        row=1, col=1,
     )
-
     fig.update_layout(
-        title=dict(text=f"benchmark: {name}", x=0.5, xanchor="center"),
-        # 凡例は下、カラーバーは右 → 重ならない
+        title=dict(text=f"benchmark: {name} (3D)", x=0.5, xanchor="center"),
         legend=dict(
             orientation="h",
-            yanchor="top",
-            y=-0.12,
-            xanchor="center",
-            x=0.5,
+            yanchor="top", y=-0.08,
+            xanchor="center", x=0.5,
             bgcolor="rgba(255,255,255,0.9)",
             bordercolor="rgba(0,0,0,0.15)",
             borderwidth=1,
         ),
-        width=1200,
-        height=620,
-        margin=dict(l=60, r=90, t=60, b=120),
+        width=900,
+        height=700,
+        margin=dict(l=0, r=80, t=50, b=80),
     )
 
     out_path = os.path.join(OUT_DIR, f"benchmark_{name}.html")
@@ -327,44 +394,8 @@ def plot_benchmark(name, spec):
     return out_path
 
 
-def _add_param_path_3d(fig, path, color, name, legendgroup, row, col,
-                       showlegend=False, width=4, opacity=0.9):
-    """(u, v, w) パラメータ空間上の経路。"""
-    fig.add_trace(go.Scatter3d(
-        x=path[:, 0], y=path[:, 1], z=path[:, 2],
-        mode="lines",
-        line=dict(color=color, width=width),
-        opacity=opacity,
-        name=name,
-        legendgroup=legendgroup,
-        showlegend=showlegend,
-        hovertemplate=(
-            f"{name}<br>u=%{{x:.3f}}<br>v=%{{y:.3f}}<br>w=%{{z:.3f}}<extra></extra>"
-        ),
-    ), row=row, col=col)
-    fig.add_trace(go.Scatter3d(
-        x=[path[0, 0]], y=[path[0, 1]], z=[path[0, 2]],
-        mode="markers",
-        marker=dict(symbol="diamond", size=5, color=color),
-        legendgroup=legendgroup, showlegend=False,
-        hovertemplate=(
-            f"{name} start<br>u=%{{x:.3f}}<br>v=%{{y:.3f}}<br>w=%{{z:.3f}}<extra></extra>"
-        ),
-    ), row=row, col=col)
-    fig.add_trace(go.Scatter3d(
-        x=[path[-1, 0]], y=[path[-1, 1]], z=[path[-1, 2]],
-        mode="markers",
-        marker=dict(symbol="circle", size=4, color=color,
-                    line=dict(width=1, color="black")),
-        legendgroup=legendgroup, showlegend=False,
-        hovertemplate=(
-            f"{name} end<br>u=%{{x:.3f}}<br>v=%{{y:.3f}}<br>w=%{{z:.3f}}<extra></extra>"
-        ),
-    ), row=row, col=col)
-
-
 def plot_ard():
-    """3変数 ARD: w=0 断面の等高線/曲面 + (u,v,w) パラメータ空間の経路。"""
+    """3変数 ARD: w=0 断面の 3D 曲面 + (u,v,w) パラメータ空間の経路。"""
     bounds = ARD_BOUNDS
     true_opt = ARD_TRUE_OPT
     w_slice = float(true_opt[2])
@@ -374,7 +405,6 @@ def plot_ard():
     u = np.linspace(bounds[0][0], bounds[0][1], 250)
     v = np.linspace(bounds[1][0], bounds[1][1], 250)
     U, V = np.meshgrid(u, v)
-    # w=true での断面 (リッジ上)。f_ard(u,v,w) = f_se(u,v) + ridge(w)
     Z = f_se_grid(U, V) + 3.0 * (1.0 - np.exp(-(w_slice ** 2) / 2))
     vmin = float(Z.min())
     z_clip = vmin + 8
@@ -385,36 +415,22 @@ def plot_ard():
     bh_res, bh_path = run_basinhopping(f_ard, bounds, x0)
     nm_res, nm_paths = run_nelder_mead_multistart(f_ard, bounds)
 
+    x_span = bounds[0][1] - bounds[0][0]
+    y_span = bounds[1][1] - bounds[1][0]
+    z_span = float(Z_clipped.max() - Z_clipped.min()) or 1.0
+    w_span = bounds[2][1] - bounds[2][0]
+    radii_surf = _marker_radii(x_span, y_span, z_span, aspect_z=0.55)
+    radii_param = _marker_radii(x_span, y_span, w_span, aspect_z=1.0)
+
     fig = make_subplots(
-        rows=1, cols=3,
-        specs=[[{"type": "xy"}, {"type": "scene"}, {"type": "scene"}]],
+        rows=1, cols=2,
+        specs=[[{"type": "scene"}, {"type": "scene"}]],
         subplot_titles=(
-            f"uv contour (w={w_slice:g})",
             f"f(u,v) surface (w={w_slice:g})",
             "paths in (u, v, w) space",
         ),
-        column_widths=[0.32, 0.34, 0.34],
-        horizontal_spacing=0.04,
+        horizontal_spacing=0.06,
     )
-
-    colorbar_ard = dict(COLORBAR)
-    colorbar_ard["len"] = 0.75
-    colorbar_ard["x"] = 1.01
-
-    fig.add_trace(go.Contour(
-        x=u, y=v, z=Z_clipped,
-        colorscale="Viridis",
-        ncontours=100,
-        contours=dict(coloring="heatmap", showlines=False),
-        line=dict(width=0),
-        colorbar=colorbar_ard,
-        hovertemplate=(
-            f"{xlabel}=%{{x:.3f}}<br>{ylabel}=%{{y:.3f}}"
-            "<br>z=%{z:.3f}<extra></extra>"
-        ),
-        name="landscape",
-        showlegend=False,
-    ), row=1, col=1)
 
     fig.add_trace(go.Surface(
         x=u, y=v, z=Z_clipped,
@@ -422,7 +438,7 @@ def plot_ard():
         cmin=float(Z_clipped.min()),
         cmax=float(Z_clipped.max()),
         opacity=0.95,
-        showscale=False,
+        colorbar=COLORBAR,
         contours=dict(
             z=dict(show=True, usecolormap=True, project_z=False, width=1),
         ),
@@ -431,9 +447,9 @@ def plot_ard():
             "<br>z=%{z:.3f}<extra></extra>"
         ),
         name="surface",
-    ), row=1, col=2)
+        showlegend=False,
+    ), row=1, col=1)
 
-    # 無関係次元 w=0 平面 (リッジの参照)
     uu = np.linspace(bounds[0][0], bounds[0][1], 2)
     vv = np.linspace(bounds[1][0], bounds[1][1], 2)
     UU, VV = np.meshgrid(uu, vv)
@@ -445,115 +461,66 @@ def plot_ard():
         opacity=0.35,
         name="w = true",
         hoverinfo="skip",
-    ), row=1, col=3)
+        showlegend=False,
+    ), row=1, col=2)
 
     for i, p in enumerate(nm_paths):
-        _add_path_2d(
-            fig, p, color="white", name="Nelder-Mead path (x8 restarts)",
-            legendgroup="nm", row=1, col=1, showlegend=(i == 0),
-            width=1, opacity=0.35,
-        )
         _add_path_3d(
             fig, p, _path_z(f_ard, p, z_clip), color="white",
             name="Nelder-Mead path (x8 restarts)", legendgroup="nm",
-            row=1, col=2, showlegend=False, width=2, opacity=0.35,
+            row=1, col=1, radii=radii_surf, showlegend=(i == 0),
+            width=2, opacity=0.35,
         )
         _add_param_path_3d(
             fig, p, color="white", name="Nelder-Mead path (x8 restarts)",
-            legendgroup="nm", row=1, col=3, showlegend=False, width=2, opacity=0.35,
+            legendgroup="nm", row=1, col=2, radii=radii_param,
+            showlegend=False, width=2, opacity=0.35,
         )
 
-    if len(bh_path) > 1:
-        _add_path_2d(
-            fig, bh_path, color="orange", name="basinhopping path (SA+MH proxy)",
-            legendgroup="bh", row=1, col=1, width=1.5, opacity=0.85,
-        )
+    if len(_finite_points(bh_path)) > 1:
         _add_path_3d(
             fig, bh_path, _path_z(f_ard, bh_path, z_clip), color="orange",
             name="basinhopping path (SA+MH proxy)", legendgroup="bh",
-            row=1, col=2, width=5, opacity=0.95,
+            row=1, col=1, radii=radii_surf, showlegend=True, width=5, opacity=0.95,
         )
         _add_param_path_3d(
             fig, bh_path, color="orange", name="basinhopping path (SA+MH proxy)",
-            legendgroup="bh", row=1, col=3, width=5, opacity=0.95,
+            legendgroup="bh", row=1, col=2, radii=radii_param, width=5, opacity=0.95,
         )
 
-    if len(da_path) > 1:
-        _add_path_2d(
-            fig, da_path, color="red", name="dual_annealing path",
-            legendgroup="da", row=1, col=1, width=1.2, opacity=0.7,
-        )
+    if len(_finite_points(da_path)) > 1:
         _add_path_3d(
             fig, da_path, _path_z(f_ard, da_path, z_clip), color="red",
             name="dual_annealing path", legendgroup="da",
-            row=1, col=2, width=4, opacity=0.85,
+            row=1, col=1, radii=radii_surf, showlegend=True, width=4, opacity=0.85,
         )
         _add_param_path_3d(
             fig, da_path, color="red", name="dual_annealing path",
-            legendgroup="da", row=1, col=3, width=4, opacity=0.85,
+            legendgroup="da", row=1, col=2, radii=radii_param, width=4, opacity=0.85,
         )
 
     z_opt = float(min(f_ard(true_opt), z_clip))
-    fig.add_trace(go.Scatter(
-        x=[true_opt[0]], y=[true_opt[1]],
-        mode="markers",
-        marker=dict(symbol="star", size=16, color="cyan",
-                    line=dict(width=1, color="black")),
-        name="true optimum",
-        legendgroup="opt",
-        hovertemplate="true optimum<br>u=%{x:.3f}<br>v=%{y:.3f}<extra></extra>",
-    ), row=1, col=1)
-    fig.add_trace(go.Scatter3d(
-        x=[true_opt[0]], y=[true_opt[1]], z=[z_opt],
-        mode="markers",
-        marker=dict(symbol="diamond", size=6, color="cyan",
-                    line=dict(width=1, color="black")),
-        name="true optimum",
-        legendgroup="opt",
-        showlegend=False,
-        hovertemplate=(
-            "true optimum<br>u=%{x:.3f}<br>v=%{y:.3f}<br>f=%{z:.3f}<extra></extra>"
-        ),
-    ), row=1, col=2)
-    fig.add_trace(go.Scatter3d(
-        x=[true_opt[0]], y=[true_opt[1]], z=[true_opt[2]],
-        mode="markers",
-        marker=dict(symbol="diamond", size=6, color="cyan",
-                    line=dict(width=1, color="black")),
-        name="true optimum",
-        legendgroup="opt",
-        showlegend=False,
-        hovertemplate=(
-            "true optimum<br>u=%{x:.3f}<br>v=%{y:.3f}<br>w=%{z:.3f}<extra></extra>"
-        ),
-    ), row=1, col=3)
+    _add_mesh3d_marker(
+        fig, "opt", (true_opt[0], true_opt[1], z_opt),
+        radii_surf, "cyan", "opt", 1, 1,
+        name="true optimum (octahedron)", showlegend=True,
+    )
+    _add_mesh3d_marker(
+        fig, "opt", (true_opt[0], true_opt[1], true_opt[2]),
+        radii_param, "cyan", "opt", 1, 2,
+    )
 
-    fig.add_trace(go.Scatter(
-        x=[None], y=[None], mode="markers",
-        marker=dict(symbol="triangle-up-open", size=10, color="gray",
-                    line=dict(width=2, color="gray")),
-        name="start point",
-    ), row=1, col=1)
-    fig.add_trace(go.Scatter(
-        x=[None], y=[None], mode="markers",
-        marker=dict(symbol="circle", size=9, color="gray",
-                    line=dict(width=1, color="black")),
-        name="end point",
-    ), row=1, col=1)
-
-    fig.update_xaxes(title_text=xlabel, row=1, col=1)
-    fig.update_yaxes(title_text=ylabel, scaleanchor="x", scaleratio=1, row=1, col=1)
     fig.update_scenes(
         xaxis_title=xlabel, yaxis_title=ylabel, zaxis_title="neg. log density",
         aspectmode="manual", aspectratio=dict(x=1, y=1, z=0.55),
         camera=dict(eye=dict(x=1.5, y=1.5, z=1.1)),
-        row=1, col=2,
+        row=1, col=1,
     )
     fig.update_scenes(
         xaxis_title=xlabel, yaxis_title=ylabel, zaxis_title=wlabel,
         aspectmode="cube",
         camera=dict(eye=dict(x=1.6, y=1.4, z=1.0)),
-        row=1, col=3,
+        row=1, col=2,
     )
 
     fig.update_layout(
@@ -563,15 +530,15 @@ def plot_ard():
         ),
         legend=dict(
             orientation="h",
-            yanchor="top", y=-0.14,
+            yanchor="top", y=-0.08,
             xanchor="center", x=0.5,
             bgcolor="rgba(255,255,255,0.9)",
             bordercolor="rgba(0,0,0,0.15)",
             borderwidth=1,
         ),
-        width=1500,
-        height=620,
-        margin=dict(l=50, r=80, t=70, b=130),
+        width=1200,
+        height=650,
+        margin=dict(l=0, r=80, t=60, b=90),
     )
 
     out_path = os.path.join(OUT_DIR, "benchmark_ard.html")
